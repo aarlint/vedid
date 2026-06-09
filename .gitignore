@@ -1,0 +1,6 @@
+vedid
+*.o
+*.dSYM/
+.DS_Store
+*.edid
+*.bin
