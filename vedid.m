@@ -281,21 +281,31 @@ static int cmd_reset(CGDirectDisplayID d) {
 static uint32_t gVendor, gProduct; static double gAspect; static NSData *gEDIDFile;
 static CFRunLoopTimerRef gTimer;
 
+static double TargetARFor(CGDirectDisplayID d) { return gAspect > 0 ? gAspect : PixelAspect(d); }
+
 static void Reapply(void) {
     CGDirectDisplayID ids[16]; uint32_t n = 0; CGGetOnlineDisplayList(16, ids, &n);
     for (uint32_t i = 0; i < n; i++) {
         if (CGDisplayVendorNumber(ids[i]) != gVendor || CGDisplayModelNumber(ids[i]) != gProduct) continue;
+        CGSize s = CGDisplayScreenSize(ids[i]);
+        if (s.height <= 0) continue;                       // mid-reconfigure; a later event will catch it
+        double ar = s.width / s.height, target = TargetARFor(ids[i]);
+        if (fabs(ar - target) <= 0.05) continue;           // already correct -> skip (breaks self-trigger loop)
         if (gEDIDFile) applyData(ids[i], gEDIDFile);
         else cmd_aspect(ids[i], gAspect);
-        fprintf(stderr, "[watch] reapplied to display %u\n", ids[i]);
+        fprintf(stderr, "[watch] reapplied to display %u (was AR %.3f, target %.3f)\n", ids[i], ar, target);
     }
 }
 static void TimerCB(CFRunLoopTimerRef t, void *i) { Reapply(); }
 static void ReconfigCB(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *ctx) {
-    if (!(flags & kCGDisplayAddFlag)) return;
-    if (gTimer) { CFRunLoopTimerInvalidate(gTimer); CFRelease(gTimer); }
+    // A virtual-EDID drop shows up as a reconnect (Add), a mode change (SetMode), or a
+    // desktop-shape change. React to all three; the anti-loop guard in Reapply() makes
+    // the apply-induced reconfigure a no-op so we don't thrash.
+    CGDisplayChangeSummaryFlags care = kCGDisplayAddFlag | kCGDisplaySetModeFlag | kCGDisplayDesktopShapeChangedFlag;
+    if (!(flags & care)) return;
+    if (gTimer) { CFRunLoopTimerInvalidate(gTimer); CFRelease(gTimer); gTimer = NULL; }
     // debounce + post-connect settle delay (framebuffer not ready immediately)
-    gTimer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent()+1.8, 0,0,0, TimerCB, NULL);
+    gTimer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent()+1.5, 0,0,0, TimerCB, NULL);
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), gTimer, kCFRunLoopCommonModes);
 }
 
