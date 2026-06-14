@@ -52,6 +52,7 @@ run under Rosetta). No entitlements, no root needed for the override itself.
 
 ```
 vedid list
+vedid menu                                     menu-bar app (icon + per-display fix/reset, start-at-login)
 vedid aspect  [--display SEL] [--ratio W:H]   patch reported physical aspect (default: match pixels)
 vedid apply   [--display SEL] --edid FILE      apply a raw EDID file (128/256 bytes)
 vedid dump    [--display SEL] [--out FILE]     print/save the current EDID (base64 to stdout)
@@ -64,6 +65,14 @@ vedid uninstall-agent
 `SEL` = displayID number · `VENDOR:PRODUCT` in hex (e.g. `4c2d:73d3`) · a
 substring of the display name · or `external` (the default — the first non-builtin
 display).
+
+### Menu-bar app
+
+`vedid menu` runs a lightweight menu-bar app (no Dock icon). The menu lists every
+external display with its status (`aspect ok` / `MISMATCH (squished)`); click one
+to toggle the fix on/off. Managed displays are remembered and re-applied on
+reconnect/wake/mode-change. A **Start at login** item installs a per-user
+LaunchAgent (`dev.arlint.vedid.menu`) so the app launches itself at login.
 
 ### Persistence
 

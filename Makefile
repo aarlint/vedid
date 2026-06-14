@@ -1,7 +1,7 @@
 PREFIX ?= /usr/local
 BIN    ?= $(PREFIX)/bin
 CFLAGS  = -fobjc-arc -arch arm64 -mmacosx-version-min=13.0 -Wall -O2
-FRAMEWORKS = -framework Foundation -framework CoreGraphics -framework IOKit \
+FRAMEWORKS = -framework Foundation -framework AppKit -framework CoreGraphics -framework IOKit \
              -F/System/Library/PrivateFrameworks -framework CoreDisplay
 
 vedid: vedid.m

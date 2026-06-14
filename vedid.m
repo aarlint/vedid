@@ -16,9 +16,11 @@
 // License: MIT
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
 #include <sys/sysctl.h>
+#include <limits.h>
 #include <math.h>
 
 // ---- Private SPI (resolved at link time from CoreDisplay/IOKit private frameworks).
@@ -277,6 +279,8 @@ static int cmd_reset(CGDirectDisplayID d) {
     return 0;
 }
 
+static char gExe[PATH_MAX];   // absolute path of this binary (for LaunchAgent program path)
+
 // ---- watch: persist the override across sleep/replug (override is RAM-only) ----
 static uint32_t gVendor, gProduct; static double gAspect; static NSData *gEDIDFile;
 static CFRunLoopTimerRef gTimer;
@@ -355,11 +359,129 @@ static int cmd_uninstall_agent(void) {
     return 0;
 }
 
+#pragma mark - menu bar app
+
+static NSString *VP(CGDirectDisplayID d) {
+    return [NSString stringWithFormat:@"%04x:%04x", CGDisplayVendorNumber(d), CGDisplayModelNumber(d)];
+}
+
+@interface VMController : NSObject <NSMenuDelegate>
+@property(strong) NSStatusItem *item;
+@property(strong) NSUserDefaults *def;
+@property(strong) NSMutableSet<NSString *> *managed;   // vendor:product the menu keeps fixed
+- (void)reapplyAll;
+@end
+
+static VMController *gCtrl;
+
+static void MenuReconfigCB(CGDirectDisplayID d, CGDisplayChangeSummaryFlags f, void *c) {
+    CGDisplayChangeSummaryFlags care = kCGDisplayAddFlag | kCGDisplaySetModeFlag | kCGDisplayDesktopShapeChangedFlag;
+    if (!(f & care) || !gCtrl) return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:gCtrl selector:@selector(reapplyAll) object:nil];
+    [gCtrl performSelector:@selector(reapplyAll) withObject:nil afterDelay:1.5];   // debounce + settle
+}
+
+@implementation VMController
+- (instancetype)init {
+    if ((self = [super init])) {
+        _def = [[NSUserDefaults alloc] initWithSuiteName:@"dev.arlint.vedid"];
+        _managed = [NSMutableSet setWithArray:([_def arrayForKey:@"managed"] ?: @[])];
+    }
+    return self;
+}
+- (void)save { [_def setObject:_managed.allObjects forKey:@"managed"]; }
+
+- (NSString *)loginPlist { return [NSString stringWithFormat:@"%@/Library/LaunchAgents/dev.arlint.vedid.menu.plist", NSHomeDirectory()]; }
+- (BOOL)loginInstalled { return [[NSFileManager defaultManager] fileExistsAtPath:[self loginPlist]]; }
+- (void)toggleLogin:(id)s {
+    NSString *p = [self loginPlist];
+    if ([self loginInstalled]) {
+        system([[NSString stringWithFormat:@"launchctl bootout gui/%u/dev.arlint.vedid.menu 2>/dev/null", getuid()] UTF8String]);
+        [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
+    } else {
+        NSDictionary *pl = @{ @"Label": @"dev.arlint.vedid.menu",
+            @"ProgramArguments": @[ [NSString stringWithUTF8String:gExe], @"menu" ],
+            @"RunAtLoad": @YES, @"KeepAlive": @YES, @"LimitLoadToSessionType": @"Aqua" };
+        [[NSFileManager defaultManager] createDirectoryAtPath:[p stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        [pl writeToFile:p atomically:YES];   // takes effect next login (this instance already runs)
+    }
+}
+
+- (void)reapplyAll {
+    CGDirectDisplayID ids[16]; uint32_t n = 0; CGGetOnlineDisplayList(16, ids, &n);
+    for (uint32_t i = 0; i < n; i++) {
+        if (CGDisplayIsBuiltin(ids[i]) || ![_managed containsObject:VP(ids[i])]) continue;
+        CGSize s = CGDisplayScreenSize(ids[i]); if (s.height <= 0) continue;
+        double ar = s.width / s.height, target = PixelAspect(ids[i]);
+        if (fabs(ar - target) <= 0.05) continue;            // already correct -> skip
+        cmd_aspect(ids[i], 0);
+    }
+}
+
+- (void)setup {
+    _item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    NSImage *img = nil;
+    if (@available(macOS 11.0, *))
+        img = [NSImage imageWithSystemSymbolName:@"rectangle.on.rectangle.angled" accessibilityDescription:@"vedid"];
+    if (img) { img.template = YES; _item.button.image = img; } else _item.button.title = @"▣";
+    NSMenu *m = [[NSMenu alloc] init]; m.delegate = self; _item.menu = m;
+    CGDisplayRegisterReconfigurationCallback(MenuReconfigCB, NULL);
+    [self reapplyAll];
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)m {
+    [m removeAllItems];
+    NSMenuItem *hdr = [m addItemWithTitle:@"vedid — virtual EDID" action:nil keyEquivalent:@""]; hdr.enabled = NO;
+    [m addItem:[NSMenuItem separatorItem]];
+    CGDirectDisplayID ids[16]; uint32_t n = 0; CGGetOnlineDisplayList(16, ids, &n); int ext = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (CGDisplayIsBuiltin(ids[i])) continue;
+        ext++;
+        CGSize s = CGDisplayScreenSize(ids[i]);
+        double phAR = s.height ? s.width/s.height : 0, pxAR = PixelAspect(ids[i]);
+        BOOL ok = fabs(phAR - pxAR) <= 0.05;
+        NSString *t = [NSString stringWithFormat:@"%@  —  %@", DisplayName(ids[i]), ok ? @"aspect ok" : @"MISMATCH (squished)"];
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:t action:@selector(toggleDisplay:) keyEquivalent:@""];
+        it.target = self; it.tag = (NSInteger)ids[i];
+        it.state = [_managed containsObject:VP(ids[i])] ? NSControlStateValueOn : NSControlStateValueOff;
+        [m addItem:it];
+    }
+    if (ext == 0) { NSMenuItem *no = [m addItemWithTitle:@"No external display" action:nil keyEquivalent:@""]; no.enabled = NO; }
+    [m addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *login = [[NSMenuItem alloc] initWithTitle:@"Start at login" action:@selector(toggleLogin:) keyEquivalent:@""];
+    login.target = self; login.state = [self loginInstalled] ? NSControlStateValueOn : NSControlStateValueOff;
+    [m addItem:login];
+    NSMenuItem *q = [[NSMenuItem alloc] initWithTitle:@"Quit" action:@selector(quit:) keyEquivalent:@"q"]; q.target = self;
+    [m addItem:q];
+}
+
+- (void)toggleDisplay:(NSMenuItem *)s {
+    CGDirectDisplayID d = (CGDirectDisplayID)s.tag; NSString *k = VP(d);
+    if ([_managed containsObject:k]) { [_managed removeObject:k]; cmd_reset(d); }
+    else { [_managed addObject:k]; cmd_aspect(d, 0); }
+    [self save];
+}
+- (void)quit:(id)s { [NSApp terminate:nil]; }
+@end
+
+static int cmd_menu(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];   // menu-bar only, no Dock icon
+        gCtrl = [[VMController alloc] init];
+        [gCtrl setup];
+        [NSApp run];
+    }
+    return 0;
+}
+
 static void usage(void) {
     fprintf(stderr,
 "vedid — virtual EDID override for Apple Silicon (non-destructive, RAM-only)\n\n"
 "USAGE:\n"
 "  vedid list\n"
+"  vedid menu                                     menu-bar app: per-display fix/reset, start-at-login\n"
 "  vedid aspect  [--display SEL] [--ratio W:H]   patch reported physical aspect (default: match pixels)\n"
 "  vedid apply   [--display SEL] --edid FILE      apply a raw EDID file (128/256 bytes)\n"
 "  vedid dump    [--display SEL] [--out FILE]      print/save current EDID (base64 to stdout)\n"
@@ -389,6 +511,7 @@ int main(int argc, char **argv) {
     if (sysctlbyname("sysctl.proc_translated", &translated, &sz, NULL, 0) == 0 && translated == 1) {
         fprintf(stderr, "vedid: must run native arm64, not under Rosetta.\n"); return 2;
     }
+    if (!realpath(argv[0], gExe)) strncpy(gExe, argv[0], sizeof(gExe)-1);
     @autoreleasepool {
         NSMutableArray *a = [NSMutableArray array];
         for (int i = 1; i < argc; i++) [a addObject:[NSString stringWithUTF8String:argv[i]]];
@@ -398,6 +521,7 @@ int main(int argc, char **argv) {
         double ar = parseRatio(opt(a, @"--ratio"));
 
         if ([cmd isEqualToString:@"list"])  return cmd_list();
+        if ([cmd isEqualToString:@"menu"])  return cmd_menu();
         if ([cmd isEqualToString:@"watch"]) return cmd_watch(sel, ar, opt(a, @"--edid"));
         if ([cmd isEqualToString:@"install-agent"]) {
             char real[PATH_MAX]; realpath(argv[0], real);
